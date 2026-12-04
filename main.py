@@ -7,22 +7,27 @@ from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from pyrogram import Client, raw
 from tgconvert import SessionConverter
-import config
 
 # Настройка логов
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-bot = Bot(token=config.BOT_TOKEN)
+# Берем переменные из Railway
+API_ID = int(os.getenv("API_ID", "0"))
+API_HASH = os.getenv("API_HASH", "")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+
+if not all([API_ID, API_HASH, BOT_TOKEN]):
+    logger.error("❌ ОШИБКА: Не заданы API_ID, API_HASH или BOT_TOKEN в переменных Railway!")
+
+bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
 TEMP_DIR = "temp_sessions"
 os.makedirs(TEMP_DIR, exist_ok=True)
 
-# Состояния диалога
 class PaymentFlow(StatesGroup):
     waiting_zip = State()
     waiting_proxies = State()
@@ -31,7 +36,6 @@ class PaymentFlow(StatesGroup):
     waiting_card_cvv = State()
     waiting_card_holder = State()
     waiting_limit = State()
-    waiting_push_confirm = State()
 
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
@@ -58,7 +62,6 @@ async def process_proxies(message: types.Message, state: FSMContext):
         for line in message.text.split("\n"):
             line = line.strip()
             if line:
-                # Парсим строку в словарь для Pyrogram
                 try:
                     scheme, addr = line.split("://") if "://" in line else ("socks5", line)
                     if "@" in addr:
@@ -107,13 +110,13 @@ async def process_card_cvv(message: types.Message, state: FSMContext):
         return await message.answer("❌ Неверный CVV. Введи 3 цифры:")
         
     await state.update_data(cvv=cvv)
-    await message.answer("👤 Введи **Имя и Фамилию** владельца (латиницей, как на карте, например `IVAN IVANOV`):")
+    await message.answer("👤 Введи **Имя и Фамилию** владельца (латиницей, как на карте):")
     await state.set_state(PaymentFlow.waiting_card_holder)
 
 @dp.message(PaymentFlow.waiting_card_holder, F.text)
 async def process_card_holder(message: types.Message, state: FSMContext):
     await state.update_data(holder=message.text.strip().upper())
-    await message.answer("🔢 Сколько аккаунтов из архива нужно оплатить этой картой? (Введи число, например `20`):")
+    await message.answer("🔢 Сколько аккаунтов из архива нужно оплатить этой картой? (Введи число):")
     await state.set_state(PaymentFlow.waiting_limit)
 
 @dp.message(PaymentFlow.waiting_limit, F.text)
@@ -124,17 +127,16 @@ async def process_limit(message: types.Message, state: FSMContext):
     limit = int(message.text)
     data = await state.get_data()
     
-    # Запускаем обработку
-    await state.clear() # Очищаем состояние, чтобы не мешало
+    await state.clear()
     await message.answer(f"🚀 Начинаю работу. Лимит: {limit} аккаунтов. Распаковываю архив...")
     
-    # Запускаем асинхронную задачу, чтобы бот не завис на одном сообщении
     asyncio.create_task(run_payment_task(message, data, limit))
 
 async def run_payment_task(message: types.Message, data: dict, limit: int):
     zip_path = data['zip_path']
     proxies = data['proxies']
     card_info = {
+        "type": "card",
         "number": data['card_num'],
         "exp_month": data['exp_month'],
         "exp_year": data['exp_year'],
@@ -148,7 +150,6 @@ async def run_payment_task(message: types.Message, data: dict, limit: int):
     with zipfile.ZipFile(zip_path, 'r') as zip_ref:
         zip_ref.extractall(extract_path)
         
-    # Ищем tdata
     tdata_dirs = []
     for root, dirs, files in os.walk(extract_path):
         if 'tdata' in dirs:
@@ -159,7 +160,7 @@ async def run_payment_task(message: types.Message, data: dict, limit: int):
     if not tdata_dirs:
         return await message.answer("❌ В архиве не найдено tdata.")
         
-    tdata_dirs = tdata_dirs[:limit] # Берем только нужное количество
+    tdata_dirs = tdata_dirs[:limit]
     await message.answer(f"🔍 Найдено {len(tdata_dirs)} аккаунтов для обработки.")
     
     proxy_idx = 0
@@ -172,12 +173,10 @@ async def run_payment_task(message: types.Message, data: dict, limit: int):
         
         session_name = f"{TEMP_DIR}/session_{os.urandom(4).hex()}"
         try:
-            # Конвертация
             converter = SessionConverter()
             converter.convert(input_path=tdata_path, output_path=f"{session_name}.session", output_format="pyrogram")
             
-            # Подключение и оплата
-            async with Client(session_name, api_id=config.API_ID, api_hash=config.API_HASH, proxy=proxy) as app:
+            async with Client(session_name, api_id=API_ID, api_hash=API_HASH, proxy=proxy) as app:
                 await message.answer("🔗 Подключено. Запрашиваю счет Premium...")
                 
                 app_config = await app.invoke(raw.functions.help.GetAppConfig())
@@ -193,33 +192,21 @@ async def run_payment_task(message: types.Message, data: dict, limit: int):
                     data=raw.types.DataJSON(data=str(card_info))
                 )
                 
-                await message.answer("💳 Отправляю данные карты. Ожидаю 3DS-пуш...")
+                await message.answer("💳 Отправляю данные карты. ЖДУ ПОДТВЕРЖДЕНИЯ ПУША В БАНКЕ...")
                 
+                # Этот запрос будет висеть, пока ты не подтвердишь пуш в банке
                 result = await app.invoke(raw.functions.payments.SendPaymentForm(
                     form_id=form.form_id,
                     invoice=invoice,
                     credentials=credentials
                 ))
                 
-                if isinstance(result, raw.types.payments.PaymentVerificationNeeded):
-                    # Создаем кнопку для подтверждения
-                    kb = InlineKeyboardMarkup(inline_keyboard=[
-                        [InlineKeyboardButton(text="✅ Я подтвердил пуш в банке", callback_data=f"confirm_push_{idx}")]
-                    ])
-                    await message.answer(
-                        f"⚠️ Требуется подтверждение в банке.\n"
-                        f"Открой приложение банка и подтверди операцию на {card_info['number'][-4:]}.\n"
-                        f"После подтверждения нажми кнопку ниже.", 
-                        reply_markup=kb
-                    )
-                    # Ждем нажатия кнопки (упрощенная логика ожидания через while)
-                    # В реальном проекте лучше использовать CallbackQuery
-                    await asyncio.sleep(15) # Ждем 15 секунд на подтверждение
-                    await message.answer("⏳ Проверяю статус... (Если не оплатилось, значит пуш не прошел)")
-                elif isinstance(result, raw.types.payments.PaymentResult):
+                if isinstance(result, raw.types.payments.PaymentResult):
                     await message.answer("🎉 Оплата прошла успешно! Premium активирован.")
+                elif isinstance(result, raw.types.payments.PaymentVerificationNeeded):
+                    await message.answer(f"⚠️ Требуется 3DS. Ссылка: {result.url}")
                 else:
-                    await message.answer("⏳ Статус неизвестен. Проверь банк.")
+                    await message.answer("⏳ Платеж отправлен, проверь банк.")
                     
         except Exception as e:
             logger.error(f"Ошибка: {e}")
@@ -227,19 +214,15 @@ async def run_payment_task(message: types.Message, data: dict, limit: int):
         finally:
             if os.path.exists(f"{session_name}.session"):
                 os.remove(f"{session_name}.session")
-            await asyncio.sleep(2) # Пауза между аккаунтами
+            await asyncio.sleep(2)
             
-    # Очистка файлов
     shutil.rmtree(extract_path, ignore_errors=True)
     os.remove(zip_path)
     await message.answer("✅ Все аккаунты из лимита обработаны. Можешь кидать новый архив.")
 
-# Обработчик кнопки подтверждения (опционально)
-@dp.callback_query(F.data.startswith("confirm_push_"))
-async def confirm_push(callback: types.CallbackQuery):
-    await callback.message.answer("✅ Принято. Жду завершения запроса...")
-    await callback.answer()
+async def main():
+    logger.info("Бот запущен...")
+    await dp.start_polling(bot)
 
 if __name__ == "__main__":
-    logger.info("Бот запущен...")
-    asyncio.run(dp.start_polling(bot))
+    asyncio.run(main())
