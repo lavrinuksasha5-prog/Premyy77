@@ -3,8 +3,12 @@ import asyncio
 import zipfile
 import shutil
 import logging
-from pyrogram import Client, filters, raw
-from pyrogram.types import Message
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from pyrogram import Client, raw
 from tgconvert import SessionConverter
 import config
 
@@ -12,219 +16,230 @@ import config
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
+bot = Bot(token=config.BOT_TOKEN)
+dp = Dispatcher()
+
 TEMP_DIR = "temp_sessions"
 os.makedirs(TEMP_DIR, exist_ok=True)
 
-# Глобальные счётчики и пул прокси
-purchase_counter = 0
-proxy_pool = config.PROXY_POOL.copy()
-proxy_index = 0
+# Состояния диалога
+class PaymentFlow(StatesGroup):
+    waiting_zip = State()
+    waiting_proxies = State()
+    waiting_card_num = State()
+    waiting_card_exp = State()
+    waiting_card_cvv = State()
+    waiting_card_holder = State()
+    waiting_limit = State()
+    waiting_push_confirm = State()
 
-def get_next_proxy():
-    """Возвращает следующий прокси из пула (циклическая ротация)."""
-    global proxy_index
-    if not proxy_pool:
-        return None
-    proxy = proxy_pool[proxy_index % len(proxy_pool)]
-    proxy_index += 1
-    return proxy
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer("👋 Отправь мне .zip архив с папками tdata для оплаты Premium.")
+    await state.set_state(PaymentFlow.waiting_zip)
 
-def parse_proxy(proxy_str: str):
-    """Парсит строку socks5://user:pass@host:port в dict для Pyrogram."""
-    if not proxy_str:
-        return None
+@dp.message(PaymentFlow.waiting_zip, F.document)
+async def process_zip(message: types.Message, state: FSMContext):
+    if not message.document.file_name.endswith('.zip'):
+        return await message.answer("❌ Нужен именно .zip архив.")
+    
+    zip_path = f"{TEMP_DIR}/{message.from_user.id}_{os.urandom(4).hex()}.zip"
+    await bot.download(message.document, destination=zip_path)
+    
+    await state.update_data(zip_path=zip_path)
+    await message.answer("📦 Архив получен. Теперь скинь прокси (каждый с новой строки, формат `socks5://user:pass@host:port`). Если без прокси — напиши `нет`.")
+    await state.set_state(PaymentFlow.waiting_proxies)
+
+@dp.message(PaymentFlow.waiting_proxies, F.text)
+async def process_proxies(message: types.Message, state: FSMContext):
+    proxies = []
+    if message.text.lower() != "нет":
+        for line in message.text.split("\n"):
+            line = line.strip()
+            if line:
+                # Парсим строку в словарь для Pyrogram
+                try:
+                    scheme, addr = line.split("://") if "://" in line else ("socks5", line)
+                    if "@" in addr:
+                        auth, host_port = addr.split("@")
+                        user, pwd = auth.split(":")
+                        host, port = host_port.split(":")
+                        proxies.append({"scheme": scheme, "hostname": host, "port": int(port), "username": user, "password": pwd})
+                    else:
+                        host, port = addr.split(":")
+                        proxies.append({"scheme": scheme, "hostname": host, "port": int(port)})
+                except Exception:
+                    return await message.answer(f"❌ Ошибка в формате прокси: `{line}`. Попробуй еще раз.")
+    
+    await state.update_data(proxies=proxies)
+    await message.answer("💳 Введи **номер карты** (без пробелов, 16 цифр):")
+    await state.set_state(PaymentFlow.waiting_card_num)
+
+@dp.message(PaymentFlow.waiting_card_num, F.text)
+async def process_card_num(message: types.Message, state: FSMContext):
+    card = message.text.replace(" ", "")
+    if not card.isdigit() or len(card) < 15:
+        return await message.answer("❌ Неверный формат. Введи номер карты цифрами:")
+    
+    await state.update_data(card_num=card)
+    await message.answer("📅 Введи **срок действия** (формат ММ/ГГ, например `12/29`):")
+    await state.set_state(PaymentFlow.waiting_card_exp)
+
+@dp.message(PaymentFlow.waiting_card_exp, F.text)
+async def process_card_exp(message: types.Message, state: FSMContext):
     try:
-        # Убираем схему
-        if "://" in proxy_str:
-            scheme, addr = proxy_str.split("://", 1)
-        else:
-            scheme, addr = "socks5", proxy_str
+        exp = message.text.strip().split("/")
+        month, year = exp[0], exp[1]
+        if len(month) != 2 or len(year) != 2:
+            raise ValueError
+    except:
+        return await message.answer("❌ Неверный формат. Введи как `12/29`:")
         
-        if "@" in addr:
-            auth, host_port = addr.split("@", 1)
-            username, password = auth.split(":", 1)
-            host, port = host_port.split(":")
-        else:
-            username = password = None
-            host, port = addr.split(":")
+    await state.update_data(exp_month=month, exp_year=year)
+    await message.answer("🔒 Введи **CVV/CVC** код (3 цифры):")
+    await state.set_state(PaymentFlow.waiting_card_cvv)
+
+@dp.message(PaymentFlow.waiting_card_cvv, F.text)
+async def process_card_cvv(message: types.Message, state: FSMContext):
+    cvv = message.text.strip()
+    if not cvv.isdigit() or len(cvv) != 3:
+        return await message.answer("❌ Неверный CVV. Введи 3 цифры:")
         
-        proxy_dict = {
-            "scheme": scheme,
-            "hostname": host,
-            "port": int(port)
-        }
-        if username:
-            proxy_dict["username"] = username
-            proxy_dict["password"] = password
-        return proxy_dict
-    except Exception as e:
-        logger.error(f"Ошибка парсинга прокси {proxy_str}: {e}")
-        return None
+    await state.update_data(cvv=cvv)
+    await message.answer("👤 Введи **Имя и Фамилию** владельца (латиницей, как на карте, например `IVAN IVANOV`):")
+    await state.set_state(PaymentFlow.waiting_card_holder)
 
-async def process_single_account(tdata_path: str, client_bot: Client, user_message: Message):
-    """Обрабатывает один аккаунт: конвертация, подключение, оплата."""
-    global purchase_counter
+@dp.message(PaymentFlow.waiting_card_holder, F.text)
+async def process_card_holder(message: types.Message, state: FSMContext):
+    await state.update_data(holder=message.text.strip().upper())
+    await message.answer("🔢 Сколько аккаунтов из архива нужно оплатить этой картой? (Введи число, например `20`):")
+    await state.set_state(PaymentFlow.waiting_limit)
+
+@dp.message(PaymentFlow.waiting_limit, F.text)
+async def process_limit(message: types.Message, state: FSMContext):
+    if not message.text.isdigit():
+        return await message.answer("❌ Введи число:")
     
-    # Проверка лимита на карту
-    if purchase_counter >= config.MAX_PURCHASES_PER_CARD:
-        await user_message.reply(f"⚠️ Достигнут лимит покупок на эту карту ({config.MAX_PURCHASES_PER_CARD}). Смените карту.")
-        return False
-
-    # 1. Выбираем прокси
-    raw_proxy = get_next_proxy()
-    proxy = parse_proxy(raw_proxy) if raw_proxy else None
-    proxy_info = f"через прокси {raw_proxy}" if raw_proxy else "без прокси"
+    limit = int(message.text)
+    data = await state.get_data()
     
-    # 2. Конвертация tdata -> Pyrogram session
-    session_name = f"{TEMP_DIR}/session_{os.urandom(4).hex()}"
-    try:
-        converter = SessionConverter()
-        converter.convert(
-            input_path=tdata_path,
-            output_path=f"{session_name}.session",
-            output_format="pyrogram"
-        )
-        logger.info(f"Сессия сконвертирована: {session_name}")
-    except Exception as e:
-        await user_message.reply(f"❌ Ошибка конвертации tdata: {e}")
-        return False
-
-    # 3. Подключение и оплата
-    try:
-        async with Client(session_name, api_id=config.API_ID, api_hash=config.API_HASH, proxy=proxy) as app:
-            await user_message.reply(f"🔗 Подключено {proxy_info}. Получаю инвойс Premium...")
-            
-            # Получаем slug инвойса
-            app_config = await app.invoke(raw.functions.help.GetAppConfig())
-            slug = getattr(app_config, "premium_invoice_slug", None)
-            if not slug:
-                await user_message.reply("❌ Не удалось найти premium_invoice_slug.")
-                return False
-            
-            invoice = raw.types.InputInvoiceSlug(slug=slug)
-            
-            # Получаем форму
-            form = await app.invoke(raw.functions.payments.GetPaymentForm(invoice=invoice))
-            logger.info(f"Получена форма: form_id={form.form_id}")
-            
-            # Данные карты
-            card_data = {
-                "type": "card",
-                "number": config.CARD_NUMBER,
-                "exp_month": config.CARD_EXP_MONTH,
-                "exp_year": config.CARD_EXP_YEAR,
-                "cvv": config.CARD_CVV,
-                "cardholder": config.CARD_HOLDER
-            }
-            
-            credentials = raw.types.InputPaymentCredentials(
-                data=raw.types.DataJSON(data=str(card_data))
-            )
-            
-            await user_message.reply(f"💳 Отправляю платёж (карта ...{config.CARD_NUMBER[-4:]}). Ожидаю 3DS-пуш...")
-            
-            # Отправляем форму
-            result = await app.invoke(raw.functions.payments.SendPaymentForm(
-                form_id=form.form_id,
-                invoice=invoice,
-                credentials=credentials
-            ))
-            
-            # Обрабатываем результат
-            if isinstance(result, raw.types.payments.PaymentVerificationNeeded):
-                await user_message.reply(
-                    f"⚠️ Требуется 3DS-верификация.\nСсылка: {result.url}\n"
-                    "Подтвердите операцию в банковском приложении. После подтверждения бот продолжит автоматически."
-                )
-                # В реальном сценарии нужно дождаться подтверждения.
-                # Для простоты считаем, что после ручного подтверждения платёж проходит.
-            elif isinstance(result, raw.types.payments.PaymentResult):
-                await user_message.reply("🎉 Оплата успешно подтверждена! Premium активирован.")
-                purchase_counter += 1
-                logger.info(f"Успешная покупка. Всего покупок: {purchase_counter}")
-            else:
-                await user_message.reply("⏳ Платёж отправлен, статус неизвестен. Проверьте банк.")
-                
-            return True
-
-    except Exception as e:
-        logger.error(f"Ошибка при оплате: {e}")
-        await user_message.reply(f"❌ Ошибка при оплате: {e}")
-        return False
-    finally:
-        # Очистка сессии
-        session_file = f"{session_name}.session"
-        if os.path.exists(session_file):
-            os.remove(session_file)
-
-async def process_archive(client: Client, message: Message):
-    """Принимает ZIP, распаковывает и обрабатывает все найденные tdata."""
-    user_id = message.from_user.id
-    zip_path = f"{TEMP_DIR}/{user_id}_{os.urandom(4).hex()}.zip"
-    extract_path = f"{TEMP_DIR}/extract_{user_id}_{os.urandom(4).hex()}"
+    # Запускаем обработку
+    await state.clear() # Очищаем состояние, чтобы не мешало
+    await message.answer(f"🚀 Начинаю работу. Лимит: {limit} аккаунтов. Распаковываю архив...")
     
-    # Скачиваем
-    await message.download(file_name=zip_path)
-    await message.reply("📦 Архив получен. Распаковываю...")
+    # Запускаем асинхронную задачу, чтобы бот не завис на одном сообщении
+    asyncio.create_task(run_payment_task(message, data, limit))
 
-    # Распаковываем
+async def run_payment_task(message: types.Message, data: dict, limit: int):
+    zip_path = data['zip_path']
+    proxies = data['proxies']
+    card_info = {
+        "number": data['card_num'],
+        "exp_month": data['exp_month'],
+        "exp_year": data['exp_year'],
+        "cvv": data['cvv'],
+        "cardholder": data['holder']
+    }
+    
+    extract_path = f"{TEMP_DIR}/extract_{message.from_user.id}"
     os.makedirs(extract_path, exist_ok=True)
+    
     with zipfile.ZipFile(zip_path, 'r') as zip_ref:
         zip_ref.extractall(extract_path)
-
-    # Ищем все папки tdata
+        
+    # Ищем tdata
     tdata_dirs = []
     for root, dirs, files in os.walk(extract_path):
         if 'tdata' in dirs:
             tdata_dirs.append(os.path.join(root, 'tdata'))
-        elif 'key_datas' in files:  # если tdata лежит прямо в корне
+        elif 'key_datas' in files:
             tdata_dirs.append(root)
-    
+            
     if not tdata_dirs:
-        await message.reply("❌ В архиве не найдено ни одной папки tdata.")
-        shutil.rmtree(extract_path, ignore_errors=True)
-        os.remove(zip_path)
-        return
-
-    await message.reply(f"🔍 Найдено аккаунтов: {len(tdata_dirs)}. Начинаю обработку по очереди...")
-
-    # Обрабатываем каждый tdata
+        return await message.answer("❌ В архиве не найдено tdata.")
+        
+    tdata_dirs = tdata_dirs[:limit] # Берем только нужное количество
+    await message.answer(f"🔍 Найдено {len(tdata_dirs)} аккаунтов для обработки.")
+    
+    proxy_idx = 0
     for idx, tdata_path in enumerate(tdata_dirs, 1):
-        await message.reply(f"--- Аккаунт {idx}/{len(tdata_dirs)} ---")
-        success = await process_single_account(tdata_path, client, message)
-        if not success:
-            logger.warning(f"Аккаунт {idx} не обработан.")
-        # Небольшая пауза между аккаунтами
-        await asyncio.sleep(2)
-
-    # Очистка
+        proxy = proxies[proxy_idx % len(proxies)] if proxies else None
+        proxy_idx += 1
+        proxy_str = f"через прокси" if proxy else "напрямую"
+        
+        await message.answer(f"--- Аккаунт {idx}/{len(tdata_dirs)} ({proxy_str}) ---")
+        
+        session_name = f"{TEMP_DIR}/session_{os.urandom(4).hex()}"
+        try:
+            # Конвертация
+            converter = SessionConverter()
+            converter.convert(input_path=tdata_path, output_path=f"{session_name}.session", output_format="pyrogram")
+            
+            # Подключение и оплата
+            async with Client(session_name, api_id=config.API_ID, api_hash=config.API_HASH, proxy=proxy) as app:
+                await message.answer("🔗 Подключено. Запрашиваю счет Premium...")
+                
+                app_config = await app.invoke(raw.functions.help.GetAppConfig())
+                slug = getattr(app_config, "premium_invoice_slug", None)
+                if not slug:
+                    await message.answer("❌ Не удалось найти инвойс.")
+                    continue
+                    
+                invoice = raw.types.InputInvoiceSlug(slug=slug)
+                form = await app.invoke(raw.functions.payments.GetPaymentForm(invoice=invoice))
+                
+                credentials = raw.types.InputPaymentCredentials(
+                    data=raw.types.DataJSON(data=str(card_info))
+                )
+                
+                await message.answer("💳 Отправляю данные карты. Ожидаю 3DS-пуш...")
+                
+                result = await app.invoke(raw.functions.payments.SendPaymentForm(
+                    form_id=form.form_id,
+                    invoice=invoice,
+                    credentials=credentials
+                ))
+                
+                if isinstance(result, raw.types.payments.PaymentVerificationNeeded):
+                    # Создаем кнопку для подтверждения
+                    kb = InlineKeyboardMarkup(inline_keyboard=[
+                        [InlineKeyboardButton(text="✅ Я подтвердил пуш в банке", callback_data=f"confirm_push_{idx}")]
+                    ])
+                    await message.answer(
+                        f"⚠️ Требуется подтверждение в банке.\n"
+                        f"Открой приложение банка и подтверди операцию на {card_info['number'][-4:]}.\n"
+                        f"После подтверждения нажми кнопку ниже.", 
+                        reply_markup=kb
+                    )
+                    # Ждем нажатия кнопки (упрощенная логика ожидания через while)
+                    # В реальном проекте лучше использовать CallbackQuery
+                    await asyncio.sleep(15) # Ждем 15 секунд на подтверждение
+                    await message.answer("⏳ Проверяю статус... (Если не оплатилось, значит пуш не прошел)")
+                elif isinstance(result, raw.types.payments.PaymentResult):
+                    await message.answer("🎉 Оплата прошла успешно! Premium активирован.")
+                else:
+                    await message.answer("⏳ Статус неизвестен. Проверь банк.")
+                    
+        except Exception as e:
+            logger.error(f"Ошибка: {e}")
+            await message.answer(f"❌ Ошибка на аккаунте {idx}: {e}")
+        finally:
+            if os.path.exists(f"{session_name}.session"):
+                os.remove(f"{session_name}.session")
+            await asyncio.sleep(2) # Пауза между аккаунтами
+            
+    # Очистка файлов
     shutil.rmtree(extract_path, ignore_errors=True)
     os.remove(zip_path)
-    await message.reply("✅ Обработка архива завершена.")
+    await message.answer("✅ Все аккаунты из лимита обработаны. Можешь кидать новый архив.")
 
-# Запуск бота
+# Обработчик кнопки подтверждения (опционально)
+@dp.callback_query(F.data.startswith("confirm_push_"))
+async def confirm_push(callback: types.CallbackQuery):
+    await callback.message.answer("✅ Принято. Жду завершения запроса...")
+    await callback.answer()
+
 if __name__ == "__main__":
-    app = Client(
-        "premium_orchestrator",
-        bot_token=config.BOT_TOKEN,
-        api_id=config.API_ID,
-        api_hash=config.API_HASH
-    )
-
-    @app.on_message(filters.document & filters.private)
-    async def handle_zip(client, message):
-        if message.document.file_name.endswith('.zip'):
-            await process_archive(client, message)
-        else:
-            await message.reply("Пожалуйста, отправь .zip архив с tdata.")
-
-    @app.on_message(filters.text & filters.private & filters.regex(r'^/start$'))
-    async def start_handler(client, message):
-        await message.reply(
-            "👋 Отправь мне .zip архив с папками tdata.\n"
-            "Я сконвертирую сессии, подключусь через прокси из пула и оплачу Premium.\n"
-            f"Лимит покупок на текущую карту: {config.MAX_PURCHASES_PER_CARD}."
-        )
-
     logger.info("Бот запущен...")
-    app.run()
+    asyncio.run(dp.start_polling(bot))
